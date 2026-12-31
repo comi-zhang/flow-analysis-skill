@@ -9,6 +9,9 @@
 from __future__ import annotations
 
 import random
+from unittest.mock import Mock
+
+import pytest
 
 ROW_DEFAULTS = {
     "日期": "2025-07-03",
@@ -83,6 +86,37 @@ def test_balance_chain_groups_by_source(qa_flow):
     out = qa_flow.check_balance_chain(rows, {})
     assert set(out) == {"a.pdf", "b.pdf"}
     assert all(s["unmatched"] == 1 for s in out.values())
+
+
+def test_single_account_checks_group_once(qa_flow, monkeypatch):
+    check = Mock(wraps=qa_flow._unmatched_rows)
+    monkeypatch.setattr(qa_flow, "_unmatched_rows", check)
+    stat = qa_flow.check_balance_chain(chain_rows(), {})["bank.pdf"]
+    assert stat["unmatched_if_split_by_account"] == stat["unmatched"]
+    assert check.call_count == 1
+
+
+def test_balance_lookup_bounds_distance_checks(qa_flow, monkeypatch):
+    rows = [row(0.5, "支出", i) for i in range(100)]
+    distance = Mock(wraps=abs)
+    monkeypatch.setattr(qa_flow, "abs", distance, raising=False)
+    assert len(qa_flow._unmatched_rows(rows, {}, 0.02)) == len(rows)
+    assert distance.call_count <= 2 * len(rows)
+
+
+@pytest.mark.parametrize("tol", [-1, 0, 0.02, 0.125, float("nan"), float("inf")])
+def test_balance_lookup_matches_linear_scan_in_input_order(qa_flow, tol):
+    balances = [1.0, 1.0, float("nan"), 2.0, -1.0, float("-inf"), float("inf")]
+    rows = [row(0.02, "支出", b) for b in balances]
+    rows += [row(0.02, "收入", 1.0), row(0, "收入", 2.0), row(0.12, "收入", -1)]
+    expected = []
+    for r in rows:
+        signed = r["金额"] if r["收支方向"] == "收入" else -r["金额"]
+        before = round(r["账户余额"] - signed, 2)
+        if not any(abs(before - b) <= tol for b in balances):
+            expected.append((r, str(before)))
+    actual = qa_flow._unmatched_rows(rows, {}, tol)
+    assert [(r, str(before)) for r, before in actual] == expected
 
 
 def test_time_precision_flags_date_only_rows(qa_flow):

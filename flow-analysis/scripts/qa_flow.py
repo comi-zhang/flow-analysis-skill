@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -83,6 +85,20 @@ def minute_of(value) -> int | None:
     return None if (hh == 0 and mm == 0) else hh * 60 + mm
 
 
+def _has_balance(pool: list[float], before: float, tol: float) -> bool:
+    """有序余额中只需检查前序余额两侧的最近值，保留原浮点差值判据。"""
+    if not pool:
+        return False
+    if math.isinf(before):
+        # 同号无穷相减为 NaN，取另一端以兼容无限容差。
+        other = pool[0] if before > 0 else pool[-1]
+        return abs(before - other) <= tol
+    i = bisect_left(pool, before)
+    return (i < len(pool) and abs(before - pool[i]) <= tol) or (
+        i > 0 and abs(before - pool[i - 1]) <= tol
+    )
+
+
 def _unmatched_rows(items: list[dict], fmap: dict, tol: float) -> list[tuple[dict, float]]:
     """返回「前序余额在同组余额集合中找不到」的记录，附带算出的前序余额。
 
@@ -91,13 +107,14 @@ def _unmatched_rows(items: list[dict], fmap: dict, tol: float) -> list[tuple[dic
         支出：前序余额 = 本笔余额 + 金额
         收入：前序余额 = 本笔余额 − 金额
     """
-    pool = {round(num(get(r, "balance", fmap)), 2) for r in items}
+    balances = [round(num(get(r, "balance", fmap)), 2) for r in items]
+    # NaN 与任何余额都不匹配，也会破坏二分查找要求的排序。
+    pool = sorted({b for b in balances if not math.isnan(b)})
     bad: list[tuple[dict, float]] = []
-    for row in items:
-        balance = round(num(get(row, "balance", fmap)), 2)
+    for row, balance in zip(items, balances):
         signed = -num(get(row, "amount", fmap)) if get(row, "direction", fmap) == "支出" else num(get(row, "amount", fmap))
         before = round(balance - signed, 2)
-        if not any(abs(before - b) <= tol for b in pool):
+        if not _has_balance(pool, before, tol):
             bad.append((row, before))
     return bad
 
@@ -138,7 +155,9 @@ def check_balance_chain(rows: list[dict], fmap: dict, tol: float = 0.02) -> dict
             accounts[str(get(r, "account", fmap))].append(r)
 
         bad = _unmatched_rows(items, fmap, tol)
-        bad_split = sum(len(_unmatched_rows(v, fmap, tol)) for v in accounts.values())
+        bad_split = len(bad)
+        if len(accounts) > 1:
+            bad_split = sum(len(_unmatched_rows(v, fmap, tol)) for v in accounts.values())
         samples = [
             f"{get(row, 'date', fmap)} {num(get(row, 'amount', fmap)):,.2f} "
             f"余额 {num(get(row, 'balance', fmap)):,.2f}（前序 {before:,.2f} 无对应记录）"
